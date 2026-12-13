@@ -2179,6 +2179,65 @@ def _pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
     return np.float64(min(max(result, -1.0), 1.0))
 
 
+def _pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray | None:
+    """Compute dense Pearson correlations in blocks, or defer to pairwise code."""
+    nrows, ncols = mat.shape
+    if not 32 <= ncols <= 512:
+        return None
+    # Fit the extra Gram matrix, row block, and column statistics in the
+    # byte budget of the pairwise implementation's boolean validity mask.
+    block_size = min(2048, nrows // mat.itemsize - ncols - 16)
+    # Avoid spending most of the time on matrix multiplication setup.
+    if block_size < 16:
+        return None
+    if min_periods is not None and (
+        not is_integer(min_periods) or not 0 <= min_periods <= nrows
+    ):
+        return None
+
+    lower = mat.min(axis=0)
+    upper = mat.max(axis=0)
+    # Bound the intermediate products and defer missing data to pairwise deletion.
+    if not ((lower >= -1e50).all() and (upper <= 1e50).all()):
+        return None
+    spread = upper - lower
+    magnitude = np.maximum(np.abs(lower), np.abs(upper))
+    # Preserve the pairwise implementation for very small or nearly constant data.
+    if ((spread > 0) & (spread < 1e-4 * np.maximum(1e-46, magnitude))).any():
+        return None
+
+    centered = np.empty((block_size, ncols), dtype=np.float64)
+    offset_sum = np.zeros(ncols, dtype=np.float64)
+    for start in range(0, nrows, block_size):
+        rows = mat[start : start + block_size]
+        block = centered[: len(rows)]
+        np.subtract(rows, lower, out=block)
+        offset_sum += block.sum(axis=0)
+    offset_mean = offset_sum / nrows
+
+    result = np.zeros((ncols, ncols), dtype=np.float64)
+    gram = np.empty_like(result)
+    for start in range(0, nrows, block_size):
+        rows = mat[start : start + block_size]
+        block = centered[: len(rows)]
+        np.subtract(rows, lower, out=block)
+        block -= offset_mean
+        np.matmul(block.T, block, out=gram)
+        result += gram
+
+    sum_squares = result.diagonal().copy()
+    valid = sum_squares != 0
+    sum_squares[~valid] = np.nan
+    np.multiply(sum_squares[:, None], sum_squares, out=gram)
+    np.sqrt(gram, out=gram)
+    result /= gram
+    np.clip(result, -1, 1, out=result)
+    for col in range(1, ncols):
+        result[col, :col] = result[:col, col]
+    np.fill_diagonal(result, np.where(valid, 1.0, np.nan))
+    return result
+
+
 @disallow("M8", "m8")
 def nancov(
     a: np.ndarray,

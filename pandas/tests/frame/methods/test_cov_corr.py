@@ -232,6 +232,73 @@ class TestDataFrameCorr:
         )
         tm.assert_frame_equal(result, expected)
 
+    @pytest.mark.parametrize("order", ["C", "F"])
+    @pytest.mark.parametrize("nrows", [600, 4100])
+    def test_corr_finite_blocked(self, order, nrows):
+        values = np.array(
+            np.random.default_rng(42).standard_normal((nrows, 32)), order=order
+        )
+        values[:, 0] = 0.1
+        values[:, 2] = -values[:, 1]
+        values[:, 3] += 10_000
+        values[:, 4] = values[:, 1]
+        values[:, -1] = np.finfo(float).smallest_subnormal
+        df = pd.DataFrame(values, copy=False)
+
+        with np.errstate(under="raise"):
+            result = df.corr(min_periods=len(df))
+        expected = np.full((32, 32), np.nan)
+        expected[1:-1, 1:-1] = np.corrcoef(values[:, 1:-1], rowvar=False)
+        tm.assert_frame_equal(result, pd.DataFrame(expected), rtol=1e-10, atol=1e-12)
+        # GH#45640: valid diagonal entries must be exactly one.
+        assert (result.to_numpy().diagonal()[1:-1] == 1.0).all()
+        assert result.iat[1, 4] == 1.0
+        tm.assert_frame_equal(result, result.T, check_exact=True)
+        assert df.corr(min_periods=len(df) + 1).isna().to_numpy().all()
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf, 1e-100, 1e100])
+    def test_corr_finite_blocked_fallback(self, value):
+        data = np.random.default_rng(42).standard_normal((4096, 32))
+        if np.isfinite(value):
+            data[:, 0] *= value
+        else:
+            data[0, 0] = value
+        df = pd.DataFrame(data)
+
+        result = df.corr()
+        # A two-column frame exercises pairwise correlation on the same input.
+        expected = df.iloc[:, :2].corr()
+        tm.assert_frame_equal(result.iloc[:2, :2], expected)
+
+    @pytest.mark.parametrize("shared_mask", [True, False])
+    @pytest.mark.parametrize("min_periods", [1, 630])
+    def test_corr_missing_patterns(self, shared_mask, min_periods):
+        rng = np.random.default_rng(42)
+        data = rng.standard_normal((700, 32))
+        if shared_mask:
+            data[rng.random(len(data)) < 0.06] = np.nan
+        else:
+            data[rng.random(data.shape) < 0.06] = np.nan
+        data[:, 0] = np.nan
+        df = pd.DataFrame(data)
+
+        result = df.corr(min_periods=min_periods)
+        expected = df.iloc[:, :8].corr(min_periods=min_periods)
+        tm.assert_frame_equal(result.iloc[:8, :8], expected, rtol=1e-10, atol=1e-12)
+        tm.assert_frame_equal(result, result.T, check_exact=True)
+
+    def test_corr_missing_overlap_large_offset(self):
+        rng = np.random.default_rng(42)
+        data = rng.standard_normal((1200, 32))
+        signal = np.arange(600, dtype=float) / 600
+        data[:600, 0] = 1e8 + signal
+        data[600:, 0] = -1e8 + signal
+        data[:600, 1] = signal
+        data[600:, 1] = np.nan
+
+        result = pd.DataFrame(data).corr()
+        assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-7)
+
     def test_calc_corr_small_numbers(self):
         # GH: 37452
         df = pd.DataFrame(

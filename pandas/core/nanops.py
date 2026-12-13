@@ -2192,8 +2192,9 @@ def _pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray
     # Avoid spending most of the time on matrix multiplication setup.
     if block_size < 16:
         return None
+    # Leave conversion of other scalar types to the pairwise implementation.
     if min_periods is not None and (
-        not is_integer(min_periods) or not 0 <= min_periods <= nrows
+        type(min_periods) is not int or not 0 <= min_periods <= nrows
     ):
         return None
 

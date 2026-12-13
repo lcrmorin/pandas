@@ -163,7 +163,8 @@ class PearsonCorrelationFrame:
 
     def setup(self, shape, scenario, order):
         rng = np.random.default_rng(42)
-        values = np.array(rng.standard_normal(shape), order=order)
+        values = np.empty(shape, order=order)
+        rng.standard_normal(out=values)
         if scenario == "shared_mask":
             values[rng.random(shape[0]) < 0.1] = np.nan
         elif scenario == "independent_masks":

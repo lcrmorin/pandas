@@ -289,10 +289,10 @@ class TestDataFrameCorr:
         tm.assert_frame_equal(result.iloc[:2, :2], expected)
 
     @pytest.mark.parametrize("shared_mask", [True, False])
-    @pytest.mark.parametrize("min_periods", [1, 630])
+    @pytest.mark.parametrize("min_periods", [1, 6_300])
     def test_corr_missing_patterns(self, shared_mask, min_periods):
         rng = np.random.default_rng(42)
-        data = rng.standard_normal((700, 32))
+        data = rng.standard_normal((7_000, 32))
         if shared_mask:
             data[rng.random(len(data)) < 0.06] = np.nan
         else:
@@ -307,15 +307,25 @@ class TestDataFrameCorr:
 
     def test_corr_missing_overlap_large_offset(self):
         rng = np.random.default_rng(42)
-        data = rng.standard_normal((1200, 32))
-        signal = np.arange(600, dtype=float) / 600
-        data[:600, 0] = 1e8 + signal
-        data[600:, 0] = -1e8 + signal
-        data[:600, 1] = signal
-        data[600:, 1] = np.nan
+        data = rng.standard_normal((6_800, 32))
+        midpoint = len(data) // 2
+        signal = np.arange(midpoint, dtype=float) / midpoint
+        data[:midpoint, 0] = 1e8 + signal
+        data[midpoint:, 0] = -1e8 + signal
+        data[:midpoint, 1] = signal
+        data[midpoint:, 1] = np.nan
 
         result = pd.DataFrame(data).corr()
         assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-7)
+
+    def test_corr_min_periods_int_subclass(self):
+        class MinCount(int):
+            def __le__(self, other):
+                raise AssertionError("Correlation should use the integer value")
+
+        values = np.random.default_rng(42).standard_normal((6_800, 32))
+        frame = pd.DataFrame(values)
+        assert frame.corr(min_periods=MinCount(len(frame) + 1)).isna().to_numpy().all()
 
     def test_calc_corr_small_numbers(self):
         # GH: 37452

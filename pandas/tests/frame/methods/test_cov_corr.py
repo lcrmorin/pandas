@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from pandas.errors.messages import REDUCTION_MESSAGE
-import pandas.util._test_decorators as td
-
 import pandas as pd
 import pandas._testing as tm
+import pandas.util._test_decorators as td
+from pandas._libs import algos as libalgos
+from pandas.errors.messages import REDUCTION_MESSAGE
 
 
 class TestDataFrameCov:
@@ -233,8 +233,8 @@ class TestDataFrameCorr:
         tm.assert_frame_equal(result, expected)
 
     @pytest.mark.parametrize("order", ["C", "F"])
-    @pytest.mark.parametrize("nrows", [600, 4100])
-    def test_corr_finite_blocked(self, order, nrows):
+    @pytest.mark.parametrize("nrows", [6800, 17000])
+    def test_corr_finite_blocked(self, order, nrows, monkeypatch):
         values = np.array(
             np.random.default_rng(42).standard_normal((nrows, 32)), order=order
         )
@@ -245,7 +245,11 @@ class TestDataFrameCorr:
         values[:, -1] = np.finfo(float).smallest_subnormal
         df = pd.DataFrame(values, copy=False)
 
-        with np.errstate(under="raise"):
+        def unexpected_fallback(*args, **kwargs):
+            pytest.fail("Expected the blocked Pearson path")
+
+        with monkeypatch.context() as patch, np.errstate(under="raise"):
+            patch.setattr(libalgos, "nancorr", unexpected_fallback)
             result = df.corr(min_periods=len(df))
         expected = np.full((32, 32), np.nan)
         expected[1:-1, 1:-1] = np.corrcoef(values[:, 1:-1], rowvar=False)
@@ -256,18 +260,31 @@ class TestDataFrameCorr:
         tm.assert_frame_equal(result, result.T, check_exact=True)
         assert df.corr(min_periods=len(df) + 1).isna().to_numpy().all()
 
-    @pytest.mark.parametrize("value", [np.nan, np.inf, 1e-100, 1e100])
-    def test_corr_finite_blocked_fallback(self, value):
-        data = np.random.default_rng(42).standard_normal((4096, 32))
-        if np.isfinite(value):
-            data[:, 0] *= value
-        else:
-            data[0, 0] = value
+    @pytest.mark.parametrize(
+        "value", [np.nan, np.inf, 1e-100, 1e100, pytest.param(None, id="small-frame")]
+    )
+    def test_corr_finite_blocked_fallback(self, value, monkeypatch):
+        shape = (1200, 100) if value is None else (6800, 32)
+        data = np.random.default_rng(42).standard_normal(shape)
+        if value is not None:
+            if np.isfinite(value):
+                data[:, 0] *= value
+            else:
+                data[0, 0] = value
         df = pd.DataFrame(data)
 
-        result = df.corr()
         # A two-column frame exercises pairwise correlation on the same input.
         expected = df.iloc[:, :2].corr()
+        nancorr = libalgos.nancorr
+        calls = []
+
+        def record_fallback(mat, **kwargs):
+            calls.append(mat.shape)
+            return nancorr(mat, **kwargs)
+
+        monkeypatch.setattr(libalgos, "nancorr", record_fallback)
+        result = df.corr()
+        assert calls == [data.shape]
         tm.assert_frame_equal(result.iloc[:2, :2], expected)
 
     @pytest.mark.parametrize("shared_mask", [True, False])

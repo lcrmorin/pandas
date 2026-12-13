@@ -2184,9 +2184,11 @@ def _pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray
     nrows, ncols = mat.shape
     if not 32 <= ncols <= 512:
         return None
-    # Fit the extra Gram matrix, row block, and column statistics in the
-    # byte budget of the pairwise implementation's boolean validity mask.
-    block_size = min(2048, nrows // mat.itemsize - ncols - 16)
+    # Use the pairwise validity mask to budget the NumPy working arrays. In
+    # addition to the Gram matrix and column statistics, reserve space for
+    # iterator buffers for the inputs and output of a binary ufunc.
+    iterator_rows = (3 * np.getbufsize() + ncols - 1) // ncols
+    block_size = min(2048, nrows // mat.itemsize - ncols - 16 - iterator_rows)
     # Avoid spending most of the time on matrix multiplication setup.
     if block_size < 16:
         return None
@@ -2228,7 +2230,7 @@ def _pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray
     sum_squares = result.diagonal().copy()
     valid = sum_squares != 0
     sum_squares[~valid] = np.nan
-    np.multiply(sum_squares[:, None], sum_squares, out=gram)
+    np.einsum("i,j->ij", sum_squares, sum_squares, out=gram)
     np.sqrt(gram, out=gram)
     result /= gram
     np.clip(result, -1, 1, out=result)

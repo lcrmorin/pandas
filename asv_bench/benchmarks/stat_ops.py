@@ -155,26 +155,26 @@ class Correlation:
 
 class PearsonCorrelationFrame:
     params = [
-        [1_200, 4_000, 10_000],
+        [(1_200, 100), (4_000, 100), (10_000, 100), (4_096, 256), (65_536, 64)],
         ["complete", "shared_mask", "independent_masks"],
         ["C", "F"],
     ]
-    param_names = ["nrows", "scenario", "order"]
+    param_names = ["shape", "scenario", "order"]
 
-    def setup(self, nrows, scenario, order):
+    def setup(self, shape, scenario, order):
         rng = np.random.default_rng(42)
-        values = np.array(rng.standard_normal((nrows, 100)), order=order)
+        values = np.array(rng.standard_normal(shape), order=order)
         if scenario == "shared_mask":
-            values[rng.random(nrows) < 0.1] = np.nan
+            values[rng.random(shape[0]) < 0.1] = np.nan
         elif scenario == "independent_masks":
             for col in values.T:
-                col[rng.random(nrows) < 0.1] = np.nan
+                col[rng.random(shape[0]) < 0.1] = np.nan
         self.df = pd.DataFrame(values, copy=False)
 
-    def time_corr(self, nrows, scenario, order):
+    def time_corr(self, shape, scenario, order):
         self.df.corr()
 
-    def peakmem_corr(self, nrows, scenario, order):
+    def peakmem_corr(self, shape, scenario, order):
         self.df.corr()
 
 

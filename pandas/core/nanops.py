@@ -2208,7 +2208,8 @@ def _pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray
     if ((spread > 0) & (spread < 1e-4 * np.maximum(1e-46, magnitude))).any():
         return None
 
-    centered = np.empty((block_size, ncols), dtype=np.float64)
+    order = "F" if mat.flags.f_contiguous else "C"
+    centered = np.empty((block_size, ncols), dtype=np.float64, order=order)
     offset_sum = np.zeros(ncols, dtype=np.float64)
     for start in range(0, nrows, block_size):
         rows = mat[start : start + block_size]

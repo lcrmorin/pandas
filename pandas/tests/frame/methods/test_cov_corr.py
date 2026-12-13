@@ -244,6 +244,7 @@ class TestDataFrameCorr:
         values[:, 4] = values[:, 1]
         values[:, -1] = np.finfo(float).smallest_subnormal
         df = pd.DataFrame(values, copy=False)
+        assert df.to_numpy().flags[f"{order}_CONTIGUOUS"]
 
         def unexpected_fallback(*args, **kwargs):
             pytest.fail("Expected the blocked Pearson path")

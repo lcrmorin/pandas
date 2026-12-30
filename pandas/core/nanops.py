@@ -2272,9 +2272,9 @@ def _blocked_corr_matrix(
     safe = partial.diagonal() <= ssq / 2
     gram -= partial
     ssq = gram.diagonal()
-    # Products of two sums of squares must stay in the normal range.
-    limits = np.finfo(np.float64)
-    safe &= (ssq >= np.sqrt(limits.tiny)) & (ssq <= np.sqrt(limits.max))
+    # Even a normal sum can lose precision if the squared deviations
+    # are subnormal on average.
+    safe &= (ssq >= nobs * np.finfo(np.float64).tiny) & np.isfinite(ssq)
     for col in np.flatnonzero(~safe):
         # A zero can indicate underflow as well as a constant column.
         if mat.flags.f_contiguous:
@@ -2286,8 +2286,10 @@ def _blocked_corr_matrix(
                 if (mat[start : start + rows, col] != mat[0, col]).any():
                     return None
 
-    np.multiply.outer(ssq, ssq, out=partial)
-    np.sqrt(partial, out=partial)
+    # Take the square roots first so the product stays in range.
+    # A single symmetric denominator avoids rounding the two halves differently.
+    norms = np.sqrt(ssq)
+    np.multiply.outer(norms, norms, out=partial)
     gram /= partial
     np.fill_diagonal(gram, 1.0)
     gram[~safe, :] = np.nan

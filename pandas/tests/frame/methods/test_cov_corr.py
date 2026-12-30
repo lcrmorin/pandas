@@ -336,6 +336,19 @@ class TestDataFrameCorr:
             result = pd.DataFrame(data, copy=False).corr()
         assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-13)
 
+    @pytest.mark.parametrize("scale", [1e-100, 1e100, 5e-157, 1e-200, 1e200])
+    def test_corr_tall_frame_scaled_columns(self, scale):
+        # GH#40956, the product of the sums of squares can be out of range
+        # even when the individual sums are representable.
+        pattern = [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]
+        data = np.tile(pattern, (32_768, 1)) * scale
+        with tm.assert_produces_warning(None):
+            result = pd.DataFrame(data, copy=False).corr().to_numpy()
+        rho = 1 / np.sqrt(3)
+        expected = np.array([[1.0, rho], [rho, 1.0]])
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+        tm.assert_numpy_array_equal(result, result.T)
+
     @pytest.mark.parametrize("order", ["C", "F"])
     def test_corr_tall_frame_nonfinite(self, order):
         # GH#40956, only the last two columns together lose two observations

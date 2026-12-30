@@ -297,6 +297,32 @@ class TestDataFrameCorr:
         nan = np.nan
         tm.assert_numpy_array_equal(result, np.array([[nan, nan], [nan, 1.0]]))
 
+    @pytest.mark.parametrize("ncols", [4, 8, 32])
+    @pytest.mark.parametrize("order", ["C", "F"])
+    def test_corr_tall_frame(self, ncols, order):
+        # GH#40956, include a partial final block and a constant column.
+        nrows = 2**18 // ncols + 1
+        values = np.random.default_rng(42).standard_normal((nrows, ncols))
+        values[:, 0] = 0.1
+        df = pd.DataFrame(values.copy(order=order), copy=False)
+
+        result = df.corr(min_periods=nrows).to_numpy()
+        expected = np.full((ncols, ncols), np.nan)
+        expected[1:, 1:] = np.corrcoef(values[:, 1:], rowvar=False)
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+        tm.assert_numpy_array_equal(result, result.T)
+        assert df.corr(min_periods=nrows + 1).isna().all().all()
+
+    def test_corr_tall_frame_nonfinite(self):
+        # GH#40956, only the last pair loses two observations.
+        data = np.repeat(np.arange(8_193, dtype=float)[:, None], 32, axis=1)
+        data[-1, -2] = -np.inf
+        data[-2, -1] = np.nan
+        result = pd.DataFrame(data).corr(min_periods=len(data) - 1).to_numpy()
+        expected = np.ones((32, 32))
+        expected[-2, -1] = expected[-1, -2] = np.nan
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+
     def test_corr_no_missing_values_within_bounds(self):
         # GH#40956 perfectly (anti-)correlated columns can round to just past +/-1
         rng = np.random.default_rng(2)

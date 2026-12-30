@@ -2185,27 +2185,24 @@ def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
     if not ncols:
         return finite_corr_matrix(mat, min_periods)
 
-    # Target 1 MiB for a centered block and partial Gram matrix. Increase
-    # the block height so writing a partial costs at most one byte per
-    # input value (the size of the finiteness mask it replaces).
+    # Aim for 1 MiB of scratch space, but use enough rows that writing
+    # a partial Gram matrix costs at most one byte per input value.
     row_bytes = ncols * mat.itemsize
     rows = max(row_bytes, 1024**2 // row_bytes - ncols)
+    blocked = nobs >= 2 * (rows + ncols)  # at least halve the temporary space
 
-    # Only block if the estimated temporary space at least halves.
-    blocked = nobs >= 2 * (rows + ncols)
-    # On a narrow contiguous frame it is cheaper to check for missing
-    # values before computing column means. Avoid this extra pass on views
-    # with large strides, where the means can establish finiteness instead.
+    # For narrow contiguous frames, catch missing data before computing
+    # means. For wider or strided blocks the means double as a finite check.
     narrow = row_bytes <= 64
     contiguous = mat.flags.c_contiguous or mat.flags.f_contiguous
-    checked = not blocked or (narrow and contiguous)
-    if checked:
-        if not _isfinite_in_blocks(mat, rows):
-            return libalgos.nancorr(mat, minp=min_periods)
-        if not blocked:
-            return finite_corr_matrix(mat, min_periods)
+    scan_first = not blocked or (narrow and contiguous)
+    if scan_first and not _isfinite_in_blocks(mat, rows):
+        return libalgos.nancorr(mat, minp=min_periods)
+    if not blocked:
+        return finite_corr_matrix(mat, min_periods)
 
-    # Use logical row width even for a slice with gaps between rows.
+    # Below 64 bytes per row, centering one column at a time is faster
+    # on row-major inputs. At 64 bytes, keep the vectorized subtraction.
     row_major = abs(mat.strides[1]) <= abs(mat.strides[0])
     by_column = row_major and row_bytes < 64
     with np.errstate(all="ignore"):
@@ -2216,19 +2213,17 @@ def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
         else:
             mean = mat.mean(axis=0)
 
-    # The mean can overflow even on finite input.
-    if not np.isfinite(mean).all():
-        if not checked and not _isfinite_in_blocks(mat, rows):
+        if np.isfinite(mean).all():
+            if min_periods is not None and nobs < min_periods:
+                return np.full((ncols, ncols), np.nan)
+            result = _blocked_corr_matrix(mat, mean, rows, by_column)
+            if result is not None:
+                return result
+        elif not scan_first and not _isfinite_in_blocks(mat, rows):
+            # A non-finite mean alone could be overflow on finite data.
             return libalgos.nancorr(mat, minp=min_periods)
-        return finite_corr_matrix(mat, min_periods)
-    if min_periods is not None and nobs < min_periods:
-        return np.full((ncols, ncols), np.nan)
 
-    with np.errstate(all="ignore"):
-        result = _blocked_corr_matrix(mat, mean, rows, by_column)
-    if result is None:
-        return finite_corr_matrix(mat, min_periods)
-    return result
+    return finite_corr_matrix(mat, min_periods)
 
 
 def _isfinite_in_blocks(mat: np.ndarray, rows: int) -> bool:
@@ -2247,8 +2242,7 @@ def _blocked_corr_matrix(
 ) -> np.ndarray | None:
     """Center in row blocks, falling back to scaled centering if needed."""
     nobs, ncols = mat.shape
-    order = "F" if by_column or abs(mat.strides[0]) < abs(mat.strides[1]) else "C"
-    buf = np.empty((rows, ncols), order=order)
+    buf = np.empty_like(mat, shape=(rows, ncols), order="F" if by_column else "K")
     gram = np.zeros((ncols, ncols))
     partial = np.empty_like(gram)
     residual = np.zeros(ncols)
@@ -2268,23 +2262,23 @@ def _blocked_corr_matrix(
     # time. Fall back if subtraction would cancel most of a sum of squares.
     np.multiply.outer(residual, residual, out=partial)
     partial /= nobs
-    ssq = gram.diagonal()
-    safe = partial.diagonal() <= ssq / 2
+    safe = partial.diagonal() <= gram.diagonal() / 2
     gram -= partial
+
+    # Check the average squared deviation for underflow. A true constant
+    # needs a NaN row and column, but any variation requires scaled centering.
     ssq = gram.diagonal()
-    # Even a normal sum can lose precision if the squared deviations
-    # are subnormal on average.
-    safe &= (ssq >= nobs * np.finfo(np.float64).tiny) & np.isfinite(ssq)
-    for col in np.flatnonzero(~safe):
-        # A zero can indicate underflow as well as a constant column.
-        if mat.flags.f_contiguous:
-            if mat[:, col].min() != mat[:, col].max():
+    safe &= np.isfinite(ssq) & (ssq >= nobs * np.finfo(np.float64).tiny)
+    for j in np.flatnonzero(~safe):
+        col = mat[:, j]
+        if col.flags.c_contiguous:
+            if col.min() != col.max():
                 return None
-        else:
-            # Compare strided columns in one pass with a bounded mask.
-            for start in range(0, nobs, rows):
-                if (mat[start : start + rows, col] != mat[0, col]).any():
-                    return None
+            continue
+        # Compare strided columns in one pass with a bounded mask.
+        for start in range(0, nobs, rows):
+            if (col[start : start + rows] != col[0]).any():
+                return None
 
     # Take the square roots first so the product stays in range.
     # A single symmetric denominator avoids rounding the two halves differently.

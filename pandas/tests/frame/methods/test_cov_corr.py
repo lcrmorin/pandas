@@ -297,19 +297,20 @@ class TestDataFrameCorr:
         nan = np.nan
         tm.assert_numpy_array_equal(result, np.array([[nan, nan], [nan, 1.0]]))
 
-    @pytest.mark.parametrize("layout", ["C", "F", "strided", "narrow", "sliced"])
-    def test_corr_tall_frame(self, layout):
-        # GH#40956, including a partial final block and a non-exact constant
-        n, p = (65_537, 4) if layout in ("narrow", "sliced") else (32_769, 32)
-        data = np.random.default_rng(42).standard_normal((n, p))
-        if layout == "F":
-            data = np.asfortranarray(data)
-        elif layout == "strided":
-            data = data[::-1]
-        elif layout == "sliced":
-            buf = np.empty((2 * n, 2 * p))
-            buf[::2, ::2] = data
-            data = buf[::2, ::2]
+    @pytest.mark.parametrize("p", [4, 8, 32])
+    @pytest.mark.parametrize("layout", ["C", "F", "reversed", "sliced"])
+    def test_corr_tall_frame(self, p, layout):
+        # GH#40956, 2 MiB of float64 data plus one row for a partial block.
+        n = 2**18 // p + 1
+        rng = np.random.default_rng(42)
+        if layout == "sliced":
+            data = rng.standard_normal((2 * n, 2 * p))[::2, ::2]
+        else:
+            data = rng.standard_normal((n, p))
+            if layout == "F":
+                data = np.asfortranarray(data)
+            elif layout == "reversed":
+                data = data[::-1]
         data[:, :2] = [0, 0.1]
         data.flags.writeable = False
         df = pd.DataFrame(data, copy=False)
@@ -329,7 +330,7 @@ class TestDataFrameCorr:
     def test_corr_tall_frame_shifted_or_scaled_indicator(self, offset, scale):
         # GH#40956, for the shifted case the mean rounds from 2**50 + 9/32
         # to 2**50 + 1/4. The scaled cases underflow or overflow when squared.
-        data = np.random.default_rng(42).standard_normal((32, 32_768)).T
+        data = np.random.default_rng(42).standard_normal((32, 8_192)).T
         data[:, 1] = np.arange(len(data)) % 32 < 9
         data[:, 0] = offset + scale * data[:, 1]
         with tm.assert_produces_warning(None):
@@ -352,7 +353,7 @@ class TestDataFrameCorr:
     @pytest.mark.parametrize("order", ["C", "F"])
     def test_corr_tall_frame_nonfinite(self, order):
         # GH#40956, only the last two columns together lose two observations
-        data = np.empty((32_769, 32), order=order)
+        data = np.empty((8_193, 32), order=order)
         data[:] = np.arange(len(data))[:, None]
         data[-1, -2] = -np.inf
         data[-2, -1] = np.inf
@@ -371,7 +372,7 @@ class TestDataFrameCorr:
 
     def test_corr_tall_frame_sum_overflow(self):
         # GH#40956, a non-finite mean can also arise with finite observations
-        data = np.repeat(np.arange(32_769, dtype=float)[:, None], 32, axis=1)
+        data = np.repeat(np.arange(8_193, dtype=float)[:, None], 32, axis=1)
         data[:2, 0] = 1e308
         with tm.assert_produces_warning(None):
             result = pd.DataFrame(data, copy=False).corr().to_numpy()

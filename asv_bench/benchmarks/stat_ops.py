@@ -153,6 +153,23 @@ class Correlation:
         self.df.corrwith(self.df2, axis=1, method=method)
 
 
+class PearsonCorrelationFrame:
+    params = [[(1_000, 32), (100_000, 54), (20_000, 256)], ["C", "F"]]
+    param_names = ["shape", "order"]
+
+    def setup(self, shape, order):
+        # Fill the allocation directly so setup doesn't inflate peak RSS.
+        data = np.empty(shape, order=order)
+        np.random.default_rng(42).standard_normal(out=data.ravel(order="K"))
+        self.df = pd.DataFrame(data, copy=False)
+
+    def time_corr(self, shape, order):
+        self.df.corr()
+
+    def peakmem_corr(self, shape, order):
+        self.df.corr()
+
+
 class PearsonCorrelation:
     params = [
         ["clean", "constant", "sorted_nans", "unsorted_nans"],

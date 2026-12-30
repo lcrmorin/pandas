@@ -297,6 +297,63 @@ class TestDataFrameCorr:
         nan = np.nan
         tm.assert_numpy_array_equal(result, np.array([[nan, nan], [nan, 1.0]]))
 
+    @pytest.mark.parametrize("layout", ["C", "F", "strided", "narrow"])
+    def test_corr_tall_frame(self, layout):
+        # GH#40956, including a partial final block and a non-exact constant
+        n, p = (65_537, 4) if layout == "narrow" else (32_769, 32)
+        data = np.random.default_rng(42).standard_normal((n, p))
+        if layout == "F":
+            data = np.asfortranarray(data)
+        elif layout == "strided":
+            data = data[::-1]
+        data[:, :2] = [0, 0.1]
+        data.flags.writeable = False
+        df = pd.DataFrame(data, copy=False)
+
+        with tm.assert_produces_warning(None):
+            result = df.corr(min_periods=len(df)).to_numpy()
+        expected = np.full((p, p), np.nan)
+        expected[2:, 2:] = np.corrcoef(data[:, 2:], rowvar=False)
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+        tm.assert_numpy_array_equal(result, result.T)
+        tm.assert_numpy_array_equal(result.diagonal()[2:], np.ones(p - 2))
+        assert df.corr(min_periods=len(df) + 1).isna().all().all()
+
+    @pytest.mark.parametrize(
+        "offset, scale", [(2.0**50, 1.0), (0.0, 1e-200), (0.0, 1e200)]
+    )
+    def test_corr_tall_frame_shifted_or_scaled_indicator(self, offset, scale):
+        # GH#40956, for the shifted case the mean rounds from 2**50 + 9/32
+        # to 2**50 + 1/4. The scaled cases underflow or overflow when squared.
+        data = np.random.default_rng(42).standard_normal((32, 32_768)).T
+        data[:, 1] = np.arange(len(data)) % 32 < 9
+        data[:, 0] = offset + scale * data[:, 1]
+        with tm.assert_produces_warning(None):
+            result = pd.DataFrame(data, copy=False).corr()
+        assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-13)
+
+    def test_corr_tall_frame_nonfinite(self):
+        # GH#40956, only the last two columns together lose two observations
+        data = np.repeat(np.arange(32_769, dtype=float)[:, None], 32, axis=1)
+        data[-1, -2] = -np.inf
+        data[-2, -1] = np.inf
+        df = pd.DataFrame(data, copy=False)
+
+        result = df.corr(min_periods=len(df) - 1).to_numpy()
+        expected = np.ones((32, 32))
+        expected[-2, -1] = expected[-1, -2] = np.nan
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+
+    def test_corr_tall_frame_sum_overflow(self):
+        # GH#40956, a non-finite mean can also arise with finite observations
+        data = np.repeat(np.arange(32_769, dtype=float)[:, None], 32, axis=1)
+        data[:2, 0] = 1e308
+        with tm.assert_produces_warning(None):
+            result = pd.DataFrame(data, copy=False).corr().to_numpy()
+        expected = np.ones((32, 32))
+        expected[0, :] = expected[:, 0] = np.nan
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+
     def test_corr_no_missing_values_within_bounds(self):
         # GH#40956 perfectly (anti-)correlated columns can round to just past +/-1
         rng = np.random.default_rng(2)

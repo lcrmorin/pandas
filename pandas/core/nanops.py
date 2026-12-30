@@ -2179,6 +2179,88 @@ def _pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
     return np.float64(min(max(result, -1.0), 1.0))
 
 
+def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
+    """Pearson correlations, retaining pairwise deletion for non-finite data."""
+    nobs, ncols = mat.shape
+    if not ncols or nobs < 2 or (min_periods is not None and nobs < min_periods):
+        return np.full((ncols, ncols), np.nan)
+
+    # Target 1 MiB for a centered block and partial Gram matrix. Increase
+    # the block height so writing a partial costs at most one byte per
+    # input value (the size of the finiteness mask it replaces).
+    row_bytes = ncols * mat.itemsize
+    rows = max(row_bytes, 1024**2 // row_bytes - ncols)
+    # Only block if the estimated temporary space at least halves.
+    if nobs >= 2 * (rows + ncols):
+        # A finite mean rules out missing or infinite observations. A
+        # non-finite mean can also result from overflow of finite values.
+        with np.errstate(all="ignore"):
+            # For short row strides, reductions over individual columns
+            # avoid the overhead of many small row-wise additions.
+            by_column = abs(mat.strides[1]) <= abs(mat.strides[0]) < 64
+            if by_column:
+                mean = np.array([col.mean() for col in mat.T])
+            else:
+                mean = mat.mean(axis=0)
+            if np.isfinite(mean).all():
+                result = _blocked_corr_matrix(mat, mean, rows, by_column)
+                if result is not None:
+                    return result
+                return finite_corr_matrix(mat, min_periods)
+
+    for start in range(0, nobs, rows):
+        if not np.isfinite(mat[start : start + rows]).all():
+            return libalgos.nancorr(mat, minp=min_periods)
+    return finite_corr_matrix(mat, min_periods)
+
+
+def _blocked_corr_matrix(
+    mat: np.ndarray, mean: np.ndarray, rows: int, by_column: bool
+) -> np.ndarray | None:
+    """Center in row blocks, falling back to scaled centering if needed."""
+    nobs, ncols = mat.shape
+    order = "F" if by_column or abs(mat.strides[0]) < abs(mat.strides[1]) else "C"
+    buf = np.empty((rows, ncols), order=order)
+    gram = np.zeros((ncols, ncols))
+    partial = np.empty_like(gram)
+    residual = np.zeros(ncols)
+    for start in range(0, nobs, rows):
+        values = mat[start : start + rows]
+        block = buf[: len(values)]
+        if by_column:
+            for j in range(ncols):
+                np.subtract(values[:, j], mean[j], out=block[:, j])
+        else:
+            np.subtract(values, mean, out=block)
+        residual += block.sum(axis=0)
+        np.matmul(block.T, block, out=partial)
+        gram += partial
+
+    # Correct for rounding of the first mean without centering a second
+    # time. Fall back if subtraction would cancel most of a sum of squares.
+    np.multiply.outer(residual, residual, out=partial)
+    partial /= nobs
+    ssq = gram.diagonal()
+    safe = partial.diagonal() <= ssq / 2
+    gram -= partial
+    ssq = gram.diagonal()
+    # Products of two sums of squares must stay in the normal range.
+    limits = np.finfo(np.float64)
+    safe &= (ssq >= np.sqrt(limits.tiny)) & (ssq <= np.sqrt(limits.max))
+    for col in np.flatnonzero(~safe):
+        # A zero can indicate underflow as well as a constant column.
+        if mat[:, col].min() != mat[:, col].max():
+            return None
+
+    np.multiply.outer(ssq, ssq, out=partial)
+    np.sqrt(partial, out=partial)
+    gram /= partial
+    np.fill_diagonal(gram, 1.0)
+    gram[~safe, :] = np.nan
+    gram[:, ~safe] = np.nan
+    return np.clip(gram, -1.0, 1.0, out=gram)
+
+
 def finite_corr_matrix(mat: np.ndarray, min_periods: int | None = None) -> np.ndarray:
     """
     Pearson correlation between the columns of an all-finite 2D float64 array.

@@ -2185,30 +2185,28 @@ def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
     if not ncols:
         return finite_corr_matrix(mat, min_periods)
 
-    # Aim for 1 MiB of scratch space, but use enough rows that writing
-    # a partial Gram matrix costs at most one byte per input value.
+    # Target 1 MiB, allowing at most one byte per input value to write
+    # each partial Gram matrix. The block and partial matrix together must
+    # use at most half the space of a full centered copy.
     row_bytes = ncols * mat.itemsize
     rows = max(row_bytes, 1024**2 // row_bytes - ncols)
-    blocked = nobs >= 2 * (rows + ncols)  # at least halve the temporary space
+    blocked = nobs >= 2 * (rows + ncols)
 
-    # For narrow contiguous frames, catch missing data before computing
-    # means. For wider or strided blocks the means double as a finite check.
-    narrow = row_bytes <= 64
-    contiguous = mat.flags.c_contiguous or mat.flags.f_contiguous
-    scan_first = not blocked or (narrow and contiguous)
+    # For narrow contiguous inputs, checking for missing data up front is
+    # cheaper than computing means first. Otherwise use the means as a check.
+    scan_first = not blocked or (row_bytes <= 64 and mat.flags.forc)
     if scan_first and not _isfinite_in_blocks(mat, rows):
         return libalgos.nancorr(mat, minp=min_periods)
     if not blocked:
         return finite_corr_matrix(mat, min_periods)
 
-    # Below 64 bytes per row, centering one column at a time is faster
-    # on row-major inputs. At 64 bytes, keep the vectorized subtraction.
+    # Center short rows one column at a time to avoid strided broadcasting.
     row_major = abs(mat.strides[1]) <= abs(mat.strides[0])
     by_column = row_major and row_bytes < 64
     with np.errstate(all="ignore"):
         if by_column:
             mean = np.array([col.mean() for col in mat.T])
-        elif narrow and (contiguous or row_major):
+        elif row_major:
             mean = np.einsum("ij->j", mat) / nobs
         else:
             mean = mat.mean(axis=0)
@@ -2220,7 +2218,7 @@ def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
             if result is not None:
                 return result
         elif not scan_first and not _isfinite_in_blocks(mat, rows):
-            # A non-finite mean alone could be overflow on finite data.
+            # A non-finite mean can also be the result of overflow.
             return libalgos.nancorr(mat, minp=min_periods)
 
     return finite_corr_matrix(mat, min_periods)
@@ -2265,29 +2263,31 @@ def _blocked_corr_matrix(
     safe = partial.diagonal() <= gram.diagonal() / 2
     gram -= partial
 
-    # Check the average squared deviation for underflow. A true constant
-    # needs a NaN row and column, but any variation requires scaled centering.
+    # Only true constants can be marked NaN without retrying scaled centering.
     ssq = gram.diagonal()
     safe &= np.isfinite(ssq) & (ssq >= nobs * np.finfo(np.float64).tiny)
-    for j in np.flatnonzero(~safe):
-        col = mat[:, j]
-        if col.flags.c_contiguous:
-            if col.min() != col.max():
+    constant = ~safe
+    if mat.flags.c_contiguous and constant.all():
+        # Compare adjacent rows, including the pair across each block boundary.
+        del block, buf
+        for start in range(1, nobs, rows):
+            values = mat[start - 1 : start + rows]
+            if not np.array_equal(values[:-1], values[1:]):
                 return None
-            continue
-        # Compare strided columns in one pass with a bounded mask.
+        gram.fill(np.nan)
+        return gram
+    for j in np.flatnonzero(constant):
+        col = mat[:, j]
         for start in range(0, nobs, rows):
             if (col[start : start + rows] != col[0]).any():
                 return None
 
-    # Take the square roots first so the product stays in range.
-    # A single symmetric denominator avoids rounding the two halves differently.
+    # Take square roots before multiplying to keep the denominator in range.
     norms = np.sqrt(ssq)
     np.multiply.outer(norms, norms, out=partial)
     gram /= partial
     np.fill_diagonal(gram, 1.0)
-    gram[~safe, :] = np.nan
-    gram[:, ~safe] = np.nan
+    gram[constant, :] = gram[:, constant] = np.nan
     return np.clip(gram, -1.0, 1.0, out=gram)
 
 

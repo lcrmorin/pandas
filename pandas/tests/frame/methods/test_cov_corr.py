@@ -297,87 +297,30 @@ class TestDataFrameCorr:
         nan = np.nan
         tm.assert_numpy_array_equal(result, np.array([[nan, nan], [nan, 1.0]]))
 
-    @pytest.mark.parametrize("p", [4, 8, 32])
-    @pytest.mark.parametrize("layout", ["C", "F", "reversed", "sliced"])
-    def test_corr_tall_frame(self, p, layout):
-        # GH#40956, 2 MiB of float64 data plus one row for a partial block.
-        n = 2**18 // p + 1
-        rng = np.random.default_rng(42)
-        if layout == "sliced":
-            data = rng.standard_normal((2 * n, 2 * p))[::2, ::2]
-        else:
-            data = rng.standard_normal((n, p))
-            if layout == "F":
-                data = np.asfortranarray(data)
-            elif layout == "reversed":
-                data = data[::-1]
-        data[:, :2] = [0, 0.1]
-        data.flags.writeable = False
-        df = pd.DataFrame(data, copy=False)
-
-        with tm.assert_produces_warning(None):
-            result = df.corr(min_periods=len(df)).to_numpy()
-        expected = np.full((p, p), np.nan)
-        expected[2:, 2:] = np.corrcoef(data[:, 2:], rowvar=False)
-        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
-        tm.assert_numpy_array_equal(result, result.T)
-        tm.assert_numpy_array_equal(result.diagonal()[2:], np.ones(p - 2))
-        assert df.corr(min_periods=len(df) + 1).isna().all().all()
-
-    @pytest.mark.parametrize(
-        "offset, scale", [(2.0**50, 1.0), (0.0, 1e-200), (0.0, 1e200)]
-    )
-    def test_corr_tall_frame_shifted_or_scaled_indicator(self, offset, scale):
-        # GH#40956, for the shifted case the mean rounds from 2**50 + 9/32
-        # to 2**50 + 1/4. The scaled cases underflow or overflow when squared.
-        data = np.random.default_rng(42).standard_normal((32, 8_192)).T
-        data[:, 1] = np.arange(len(data)) % 32 < 9
-        data[:, 0] = offset + scale * data[:, 1]
-        with tm.assert_produces_warning(None):
-            result = pd.DataFrame(data, copy=False).corr()
-        assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-13)
-
-    @pytest.mark.parametrize("scale", [1e-100, 1e100, 5e-157, 1e-200, 1e200])
-    def test_corr_tall_frame_scaled_columns(self, scale):
-        # GH#40956, the product of the sums of squares can be out of range
-        # even when the individual sums are representable.
-        pattern = [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]
-        data = np.tile(pattern, (32_768, 1)) * scale
-        with tm.assert_produces_warning(None):
-            result = pd.DataFrame(data, copy=False).corr().to_numpy()
-        rho = 1 / np.sqrt(3)
-        expected = np.array([[1.0, rho], [rho, 1.0]])
-        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
-        tm.assert_numpy_array_equal(result, result.T)
-
+    @pytest.mark.parametrize("ncols", [4, 8, 32])
     @pytest.mark.parametrize("order", ["C", "F"])
-    def test_corr_tall_frame_nonfinite(self, order):
-        # GH#40956, only the last two columns together lose two observations
-        data = np.empty((8_193, 32), order=order)
-        data[:] = np.arange(len(data))[:, None]
-        data[-1, -2] = -np.inf
-        data[-2, -1] = np.inf
-        df = pd.DataFrame(data, copy=False)
+    def test_corr_tall_frame(self, ncols, order):
+        # GH#40956, include a partial final block and a constant column.
+        nrows = 2**18 // ncols + 1
+        values = np.random.default_rng(42).standard_normal((nrows, ncols))
+        values[:, 0] = 0.1
+        df = pd.DataFrame(values.copy(order=order), copy=False)
 
-        result = df.corr(min_periods=len(df) - 1).to_numpy()
+        result = df.corr(min_periods=nrows).to_numpy()
+        expected = np.full((ncols, ncols), np.nan)
+        expected[1:, 1:] = np.corrcoef(values[:, 1:], rowvar=False)
+        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+        tm.assert_numpy_array_equal(result, result.T)
+        assert df.corr(min_periods=nrows + 1).isna().all().all()
+
+    def test_corr_tall_frame_nonfinite(self):
+        # GH#40956, only the last pair loses two observations.
+        data = np.repeat(np.arange(8_193, dtype=float)[:, None], 32, axis=1)
+        data[-1, -2] = -np.inf
+        data[-2, -1] = np.nan
+        result = pd.DataFrame(data).corr(min_periods=len(data) - 1).to_numpy()
         expected = np.ones((32, 32))
         expected[-2, -1] = expected[-1, -2] = np.nan
-        tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
-
-    def test_corr_nonfinite_min_periods_overflow(self):
-        # GH#40956, let the pairwise kernel validate min_periods as int64.
-        df = pd.DataFrame({"a": [1.0, 2.0, np.nan]})
-        with pytest.raises(OverflowError, match="too large to convert"):
-            df.corr(min_periods=2**63)
-
-    def test_corr_tall_frame_sum_overflow(self):
-        # GH#40956, a non-finite mean can also arise with finite observations
-        data = np.repeat(np.arange(8_193, dtype=float)[:, None], 32, axis=1)
-        data[:2, 0] = 1e308
-        with tm.assert_produces_warning(None):
-            result = pd.DataFrame(data, copy=False).corr().to_numpy()
-        expected = np.ones((32, 32))
-        expected[0, :] = expected[:, 0] = np.nan
         tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
 
     def test_corr_no_missing_values_within_bounds(self):

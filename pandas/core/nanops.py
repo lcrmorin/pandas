@@ -2182,36 +2182,64 @@ def _pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
 def pearson_corr_matrix(mat: np.ndarray, min_periods: int | None) -> np.ndarray:
     """Pearson correlations, retaining pairwise deletion for non-finite data."""
     nobs, ncols = mat.shape
-    if not ncols or nobs < 2 or (min_periods is not None and nobs < min_periods):
-        return np.full((ncols, ncols), np.nan)
+    if not ncols:
+        return finite_corr_matrix(mat, min_periods)
 
     # Target 1 MiB for a centered block and partial Gram matrix. Increase
     # the block height so writing a partial costs at most one byte per
     # input value (the size of the finiteness mask it replaces).
     row_bytes = ncols * mat.itemsize
     rows = max(row_bytes, 1024**2 // row_bytes - ncols)
-    # Only block if the estimated temporary space at least halves.
-    if nobs >= 2 * (rows + ncols):
-        # A finite mean rules out missing or infinite observations. A
-        # non-finite mean can also result from overflow of finite values.
-        with np.errstate(all="ignore"):
-            # For short row strides, reductions over individual columns
-            # avoid the overhead of many small row-wise additions.
-            by_column = abs(mat.strides[1]) <= abs(mat.strides[0]) < 64
-            if by_column:
-                mean = np.array([col.mean() for col in mat.T])
-            else:
-                mean = mat.mean(axis=0)
-            if np.isfinite(mean).all():
-                result = _blocked_corr_matrix(mat, mean, rows, by_column)
-                if result is not None:
-                    return result
-                return finite_corr_matrix(mat, min_periods)
 
-    for start in range(0, nobs, rows):
-        if not np.isfinite(mat[start : start + rows]).all():
+    # Only block if the estimated temporary space at least halves.
+    blocked = nobs >= 2 * (rows + ncols)
+    # On a narrow contiguous frame it is cheaper to check for missing
+    # values before computing column means. Avoid this extra pass on views
+    # with large strides, where the means can establish finiteness instead.
+    narrow = row_bytes <= 64
+    contiguous = mat.flags.c_contiguous or mat.flags.f_contiguous
+    checked = not blocked or (narrow and contiguous)
+    if checked:
+        if not _isfinite_in_blocks(mat, rows):
             return libalgos.nancorr(mat, minp=min_periods)
-    return finite_corr_matrix(mat, min_periods)
+        if not blocked:
+            return finite_corr_matrix(mat, min_periods)
+
+    # Use logical row width even for a slice with gaps between rows.
+    row_major = abs(mat.strides[1]) <= abs(mat.strides[0])
+    by_column = row_major and row_bytes < 64
+    with np.errstate(all="ignore"):
+        if by_column:
+            mean = np.array([col.mean() for col in mat.T])
+        elif narrow and (contiguous or row_major):
+            mean = np.einsum("ij->j", mat) / nobs
+        else:
+            mean = mat.mean(axis=0)
+
+    # The mean can overflow even on finite input.
+    if not np.isfinite(mean).all():
+        if not checked and not _isfinite_in_blocks(mat, rows):
+            return libalgos.nancorr(mat, minp=min_periods)
+        return finite_corr_matrix(mat, min_periods)
+    if min_periods is not None and nobs < min_periods:
+        return np.full((ncols, ncols), np.nan)
+
+    with np.errstate(all="ignore"):
+        result = _blocked_corr_matrix(mat, mean, rows, by_column)
+    if result is None:
+        return finite_corr_matrix(mat, min_periods)
+    return result
+
+
+def _isfinite_in_blocks(mat: np.ndarray, rows: int) -> bool:
+    # Scan in memory order without copying non-contiguous views.
+    if mat.flags.f_contiguous:
+        rows *= mat.shape[1]
+        mat = mat.ravel(order="K")
+    for start in range(0, len(mat), rows):
+        if not np.isfinite(mat[start : start + rows]).all():
+            return False
+    return True
 
 
 def _blocked_corr_matrix(
@@ -2232,7 +2260,7 @@ def _blocked_corr_matrix(
                 np.subtract(values[:, j], mean[j], out=block[:, j])
         else:
             np.subtract(values, mean, out=block)
-        residual += block.sum(axis=0)
+        residual += np.einsum("ij->j", block)
         np.matmul(block.T, block, out=partial)
         gram += partial
 
@@ -2249,8 +2277,14 @@ def _blocked_corr_matrix(
     safe &= (ssq >= np.sqrt(limits.tiny)) & (ssq <= np.sqrt(limits.max))
     for col in np.flatnonzero(~safe):
         # A zero can indicate underflow as well as a constant column.
-        if mat[:, col].min() != mat[:, col].max():
-            return None
+        if mat.flags.f_contiguous:
+            if mat[:, col].min() != mat[:, col].max():
+                return None
+        else:
+            # Compare strided columns in one pass with a bounded mask.
+            for start in range(0, nobs, rows):
+                if (mat[start : start + rows, col] != mat[0, col]).any():
+                    return None
 
     np.multiply.outer(ssq, ssq, out=partial)
     np.sqrt(partial, out=partial)

@@ -297,15 +297,19 @@ class TestDataFrameCorr:
         nan = np.nan
         tm.assert_numpy_array_equal(result, np.array([[nan, nan], [nan, 1.0]]))
 
-    @pytest.mark.parametrize("layout", ["C", "F", "strided", "narrow"])
+    @pytest.mark.parametrize("layout", ["C", "F", "strided", "narrow", "sliced"])
     def test_corr_tall_frame(self, layout):
         # GH#40956, including a partial final block and a non-exact constant
-        n, p = (65_537, 4) if layout == "narrow" else (32_769, 32)
+        n, p = (65_537, 4) if layout in ("narrow", "sliced") else (32_769, 32)
         data = np.random.default_rng(42).standard_normal((n, p))
         if layout == "F":
             data = np.asfortranarray(data)
         elif layout == "strided":
             data = data[::-1]
+        elif layout == "sliced":
+            buf = np.empty((2 * n, 2 * p))
+            buf[::2, ::2] = data
+            data = buf[::2, ::2]
         data[:, :2] = [0, 0.1]
         data.flags.writeable = False
         df = pd.DataFrame(data, copy=False)
@@ -332,9 +336,11 @@ class TestDataFrameCorr:
             result = pd.DataFrame(data, copy=False).corr()
         assert result.iat[0, 1] == pytest.approx(1.0, abs=1e-13)
 
-    def test_corr_tall_frame_nonfinite(self):
+    @pytest.mark.parametrize("order", ["C", "F"])
+    def test_corr_tall_frame_nonfinite(self, order):
         # GH#40956, only the last two columns together lose two observations
-        data = np.repeat(np.arange(32_769, dtype=float)[:, None], 32, axis=1)
+        data = np.empty((32_769, 32), order=order)
+        data[:] = np.arange(len(data))[:, None]
         data[-1, -2] = -np.inf
         data[-2, -1] = np.inf
         df = pd.DataFrame(data, copy=False)
@@ -343,6 +349,12 @@ class TestDataFrameCorr:
         expected = np.ones((32, 32))
         expected[-2, -1] = expected[-1, -2] = np.nan
         tm.assert_almost_equal(result, expected, rtol=0, atol=1e-13)
+
+    def test_corr_nonfinite_min_periods_overflow(self):
+        # GH#40956, let the pairwise kernel validate min_periods as int64.
+        df = pd.DataFrame({"a": [1.0, 2.0, np.nan]})
+        with pytest.raises(OverflowError, match="too large to convert"):
+            df.corr(min_periods=2**63)
 
     def test_corr_tall_frame_sum_overflow(self):
         # GH#40956, a non-finite mean can also arise with finite observations

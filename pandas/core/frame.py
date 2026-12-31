@@ -16872,10 +16872,7 @@ class DataFrame(NDFrame, OpsMixin):
         mat = data.to_numpy(dtype=float, na_value=np.nan, copy=False)
 
         if method == "pearson":
-            if np.isfinite(mat).all():
-                correl = nanops.finite_corr_matrix(mat, min_periods)
-            else:
-                correl = libalgos.nancorr(mat, minp=min_periods)
+            correl = nanops.pearson_corr_matrix(mat, min_periods)
         elif method == "spearman":
             if np.isfinite(mat).all():
                 correl = nanops.finite_corr_matrix(libalgos.rank_2d(mat), min_periods)
